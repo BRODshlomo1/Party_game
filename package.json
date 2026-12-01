@@ -1,7 +1,8 @@
 {
   "name": "hakhi-nadir",
   "version": "1.0.0",
-  "description": "משחק הכי נדיר",
+  "private": true,
+  "description": "הכי נדיר - משחק חברתי בזמן אמת",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
   "engines": { "node": ">=18" }
