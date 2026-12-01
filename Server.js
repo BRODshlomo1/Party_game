@@ -1,289 +1,518 @@
-// משחק "הכי נדיר" - שרת בלי תלויות. הרצה: node server.js
+'use strict';
+/*
+ * "הכי נדיר" - משחק חברתי בזמן אמת
+ * שרת Node.js אחד, בלי שום תלויות. כל הממשק (שחקן + מנחה) נמצא בתוך הקובץ הזה.
+ *
+ * הרצה מקומית:   node server.js     ואז לפתוח  http://localhost:3000   (מנחה: /host)
+ *
+ * הגדרות (אפשר לשנות כמשתני סביבה בשרת, או כאן למטה):
+ *   HOST_CODE        קוד הכניסה של המנחה (ברירת מחדל: 5050)
+ *   ANSWER_SECONDS   זמן לכל שאלה בשניות (ברירת מחדל: 30)
+ */
+
 const http = require('http');
 const crypto = require('crypto');
-const PORT = process.env.PORT || 3000;
-const HOST_PIN = process.env.HOST_PIN || '5050';
-const MAX_POINTS = 100; // ניקוד לתשובה ייחודית. קבוצה של c אנשים מקבלת MAX_POINTS/c
 
-const fs = require('fs'), path = require('path');
-function loadQuestions() {
-  try { return fs.readFileSync(path.join(__dirname, 'questions.txt'), 'utf8').split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('#')); } catch (e) { return []; }
+const PORT = Number(process.env.PORT) || 3000;
+const HOST_CODE = String(process.env.HOST_CODE || '5050');
+const ANSWER_SECONDS = Math.max(5, Number(process.env.ANSWER_SECONDS) || 30);
+const MAX_PLAYERS = 10;
+const GRACE_MS = 800; // מרווח קטן לעיכוב רשת: תשובה שנשלחה ב-0 עדיין נקלטת, אחרי זה לא
+const MAX_ANSWER_LEN = 60;
+const MAX_NAME_LEN = 18;
+
+// ---------------------------------------------------------------------------
+// שאלות ברירת מחדל. אפשר להחליף כאן, או ישירות בדף המנחה (עריכת שאלות).
+// ---------------------------------------------------------------------------
+const DEFAULT_QUESTIONS = [
+  'שם של חברת ילדות של אמא',
+  'מורה בצוות של אמא',
+  'אוכל שאמא אוהבת',
+  'מקום בעולם שאמא חולמת לטייל בו',
+  'שיר שאמא אוהבת לשמוע',
+  'מילה או ביטוי שאמא אומרת הרבה',
+  'מתנה שאמא הייתה שמחה לקבל',
+  'מקום בארץ שאמא אוהבת לבקר בו',
+];
+
+// ---------------------------------------------------------------------------
+// נירמול כתיב ומיזוג תשובות
+// ---------------------------------------------------------------------------
+const FINALS = { 'ך': 'כ', 'ם': 'מ', 'ן': 'נ', 'ף': 'פ', 'ץ': 'צ' };
+
+// מפתח "קשיח": בלי רווחים, פיסוק, ניקוד, ובלי הבדל אותיות לועזיות גדולות/קטנות
+function strictKey(s) {
+  return String(s == null ? '' : s).normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 }
-const S = {
+// אותיות סופיות + א/ע, ת/ט, כ/ק
+function lightKey(s) {
+  return strictKey(s)
+    .replace(/[ךםןףץ]/g, (c) => FINALS[c])
+    .replace(/ע/g, 'א')
+    .replace(/ט/g, 'ת')
+    .replace(/ק/g, 'כ');
+}
+// בנוסף: כתיב מלא/חסר. מוחקים ו' וי' (חוץ מהאות הראשונה במילה)
+function fullKey(s) {
+  const l = lightKey(s);
+  if (!l) return l;
+  return l[0] + l.slice(1).replace(/[וי]/g, '');
+}
+// מילים נפרדות (לצורך שם פרטי מול שם מלא)
+function tokensOf(s) {
+  return String(s == null ? '' : s)
+    .normalize('NFC')
+    .replace(/[\u05F3\u05F4'"\u2019\u201D\u201C`\u00B4]/g, '')
+    .split(/[^\p{L}\p{N}\p{M}]+/u)
+    .map(fullKey)
+    .filter(Boolean);
+}
+// האם מרחק העריכה בין שתי מחרוזות הוא לכל היותר אות אחת
+function lev1(a, b) {
+  if (a === b) return true;
+  const la = a.length, lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+  let i = 0;
+  while (i < la && i < lb && a[i] === b[i]) i++;
+  if (la === lb) return a.slice(i + 1) === b.slice(i + 1);
+  if (la > lb) return a.slice(i + 1) === b.slice(i);
+  return b.slice(i + 1) === a.slice(i);
+}
+
+function topText(textCounts) {
+  return [...textCounts.entries()].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)[0][0];
+}
+
+/*
+ * entries: [{pkey, text}]
+ * opt: { smart: boolean, manual: [[sk,sk],...], splits: [sk,...] }
+ * מחזיר קבוצות תשובות (כל קבוצה = "אותה תשובה") וניקוד לכל שחקן.
+ */
+function groupAnswers(entries, opt) {
+  opt = opt || {};
+  const manual = opt.manual || [];
+  const splits = new Set(opt.splits || []);
+
+  const variants = new Map(); // strictKey -> variant
+  for (const e of entries) {
+    const sk = strictKey(e.text);
+    if (!sk) continue;
+    let v = variants.get(sk);
+    if (!v) {
+      v = { sk, texts: new Map(), pkeys: [], full: fullKey(e.text), light: lightKey(e.text), toks: tokensOf(e.text) };
+      variants.set(sk, v);
+    }
+    v.texts.set(e.text, (v.texts.get(e.text) || 0) + 1);
+    v.pkeys.push(e.pkey);
+  }
+
+  const arr = [...variants.values()];
+  const idx = new Map(arr.map((v, i) => [v.sk, i]));
+  const parent = arr.map((_, i) => i);
+  const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+  const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[Math.max(a, b)] = Math.min(a, b); };
+
+  if (opt.smart) {
+    const free = arr.filter((v) => !splits.has(v.sk));
+    for (let i = 0; i < free.length; i++) {
+      for (let j = i + 1; j < free.length; j++) {
+        const a = free[i], b = free[j];
+        if (a.full === b.full) union(idx.get(a.sk), idx.get(b.sk));
+        else if (a.light.length >= 4 && b.light.length >= 4 && lev1(a.light, b.light)) union(idx.get(a.sk), idx.get(b.sk));
+      }
+    }
+    // שם פרטי מול שם מלא: רק אם יש שם מלא אחד בלבד שמתאים (אחרת זה לא חד-משמעי)
+    const singles = free.filter((v) => v.toks.length === 1);
+    const multis = free.filter((v) => v.toks.length >= 2);
+    for (const s of singles) {
+      const cands = multis.filter((m) => m.toks[0] === s.toks[0]);
+      if (!cands.length) continue;
+      const roots = new Set(cands.map((m) => find(idx.get(m.sk))));
+      if (roots.size === 1) union(idx.get(s.sk), idx.get(cands[0].sk));
+    }
+  }
+  for (const pair of manual) {
+    if (idx.has(pair[0]) && idx.has(pair[1])) union(idx.get(pair[0]), idx.get(pair[1]));
+  }
+
+  const buckets = new Map();
+  arr.forEach((v, i) => {
+    const r = find(i);
+    if (!buckets.has(r)) buckets.set(r, []);
+    buckets.get(r).push(v);
+  });
+
+  const groups = [];
+  const pointsBy = new Map();
+  for (const members of buckets.values()) {
+    const pkeys = members.flatMap((m) => m.pkeys);
+    const count = pkeys.length;
+    const points = Math.round(100 / count);
+    const all = new Map();
+    members.forEach((m) => m.texts.forEach((n, t) => all.set(t, (all.get(t) || 0) + n)));
+    pkeys.forEach((pk) => pointsBy.set(pk, points));
+    groups.push({
+      id: members.map((m) => m.sk).sort()[0],
+      display: topText(all),
+      count,
+      points,
+      pkeys,
+      variants: members.map((m) => ({ sk: m.sk, text: topText(m.texts), n: m.pkeys.length })),
+    });
+  }
+  groups.sort((a, b) => b.points - a.points || a.display.localeCompare(b.display, 'he'));
+  return { groups, pointsBy };
+}
+
+// ---------------------------------------------------------------------------
+// מצב המשחק (בזיכרון השרת)
+// ---------------------------------------------------------------------------
+const state = {
   phase: 'lobby', // lobby | question | results | final
-  qi: -1,
-  questions: loadQuestions(),
-  players: {},     // id -> {name}
-  answers: {},     // qi -> {pid: raw}
-  closed: [],      // indexes of closed questions
-  manual: {},      // qi -> [[rawA, rawB], ...]
-  fuzzy: true,
+  endsAt: 0,
+  timer: null,
+  settings: { smartMerge: true },
+  questions: DEFAULT_QUESTIONS.map((t, i) => ({ id: i + 1, text: t, played: false })),
+  nextQid: DEFAULT_QUESTIONS.length + 1,
+  questionsTouched: false,
+  players: new Map(), // nameKey -> {name}
 };
+const rounds = []; // {qid,text,answers:Map,manual:[],splits:[],smart,closed}
+const clients = new Set(); // {res, host, nameKey}
 
-// ---------- נירמול עברית ----------
-const FINAL = { 'ך': 'כ', 'ם': 'מ', 'ן': 'נ', 'ף': 'פ', 'ץ': 'צ' };
-const FOLD = { 'ע': 'א', 'ט': 'ת', 'ק': 'כ' };
-function normWord(w) {
-  w = w.toLowerCase().replace(/[\u0591-\u05C7]/g, '').replace(/[^\u05D0-\u05EAa-z0-9]/g, '');
-  w = [...w].map(c => FINAL[c] || c).map(c => FOLD[c] || c).join('');
-  if (/[\u05D0-\u05EA]/.test(w)) {
-    let out = w[0] || '';
-    for (let i = 1; i < w.length; i++) if (w[i] !== 'ו' && w[i] !== 'י') out += w[i];
-    if (out.length > 2 && /[הא]$/.test(out)) out = out.slice(0, -1);
-    w = out;
-  }
-  return w;
-}
-function tokens(raw) { return String(raw).split(/\s+/).map(normWord).filter(Boolean); }
-function normKey(raw) { return tokens(raw).join(' '); }
-function lev(a, b) {
-  if (Math.abs(a.length - b.length) > 1) return 2;
-  const m = a.length, n = b.length; let prev = Array.from({ length: n + 1 }, (_, j) => j);
-  for (let i = 1; i <= m; i++) {
-    const cur = [i];
-    for (let j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-    prev = cur;
-  }
-  return prev[n];
+function currentRound() { return rounds.length ? rounds[rounds.length - 1] : null; }
+
+function computeRound(round) {
+  const entries = [];
+  for (const [pkey, text] of round.answers) if (state.players.has(pkey)) entries.push({ pkey, text });
+  return groupAnswers(entries, { smart: round.smart, manual: round.manual, splits: round.splits });
 }
 
-// ---------- קיבוץ תשובות ----------
-function groupAnswers(qi) {
-  const ans = S.answers[qi] || {};
-  const entries = Object.entries(ans).map(([pid, raw]) => ({ pid, raw: raw.trim() })).filter(e => normKey(e.raw));
-  entries.forEach(e => { e.key = normKey(e.raw); e.tok = tokens(e.raw); });
-  const parent = entries.map((_, i) => i);
-  const find = i => parent[i] === i ? i : (parent[i] = find(parent[i]));
-  const union = (a, b) => { parent[find(a)] = find(b); };
-  for (let i = 0; i < entries.length; i++) for (let j = i + 1; j < entries.length; j++) {
-    const a = entries[i], b = entries[j];
-    if (a.key === b.key) { union(i, j); continue; }
-    if (!S.fuzzy) continue;
-    const ak = a.key.replace(/ /g, ''), bk = b.key.replace(/ /g, '');
-    if (ak.length >= 4 && bk.length >= 4 && lev(ak, bk) <= 1) { union(i, j); continue; }
-    // שם פרטי מול שם מלא
-    const [s, l] = a.tok.length <= b.tok.length ? [a, b] : [b, a];
-    if (s.tok.length === 1 && l.tok.length > 1 && s.tok[0].length >= 2 && l.tok.includes(s.tok[0])) union(i, j);
-  }
-  for (const [x, y] of (S.manual[qi] || [])) {
-    const kx = normKey(x), ky = normKey(y);
-    const ix = entries.findIndex(e => e.key === kx), iy = entries.findIndex(e => e.key === ky);
-    if (ix >= 0 && iy >= 0) union(ix, iy);
-  }
-  const map = {};
-  entries.forEach((e, i) => (map[find(i)] = map[find(i)] || []).push(e));
-  const groups = Object.values(map).map(members => {
-    const freq = {};
-    members.forEach(m => freq[m.raw] = (freq[m.raw] || 0) + 1);
-    const label = Object.entries(freq).sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)[0][0];
-    const variants = [...new Set(members.map(m => m.raw))];
-    return { label, variants, count: members.length, points: Math.round(MAX_POINTS / members.length), pids: members.map(m => m.pid) };
-  }).sort((a, b) => a.count - b.count || a.label.localeCompare(b.label));
-  return groups;
-}
-function pointsFor(qi) { // pid -> points
-  const res = {};
-  for (const g of groupAnswers(qi)) for (const pid of g.pids) res[pid] = g.points;
-  return res;
-}
-function totals() {
-  const t = {};
-  for (const id in S.players) t[id] = 0;
-  for (const qi of S.closed) { const p = pointsFor(qi); for (const id in p) if (id in t) t[id] += p[id]; }
-  return t;
-}
-function leaderboard() {
-  const t = totals();
-  return Object.entries(S.players).map(([id, p]) => ({ id, name: p.name, score: t[id] })).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+function startNext() {
+  const q = state.questions.find((x) => !x.played);
+  if (!q) return { error: 'אין עוד שאלות. אפשר להוסיף בעורך השאלות.' };
+  if (!state.players.size) return { error: 'עדיין אין שחקנים במשחק' };
+  q.played = true;
+  rounds.push({ qid: q.id, text: q.text, answers: new Map(), manual: [], splits: [], smart: state.settings.smartMerge, closed: false });
+  state.phase = 'question';
+  state.endsAt = Date.now() + ANSWER_SECONDS * 1000;
+  clearTimeout(state.timer);
+  state.timer = setTimeout(closeRound, ANSWER_SECONDS * 1000 + GRACE_MS);
+  return { ok: true };
 }
 
-// ---------- תצוגות ----------
-function baseView() {
-  const q = S.qi >= 0 ? S.questions[S.qi] : null;
-  return {
-    phase: S.phase, qi: S.qi, total: S.questions.length, question: S.phase !== 'lobby' ? q : null,
-    playerCount: Object.keys(S.players).length,
-    answeredCount: Object.keys(S.answers[S.qi] || {}).length,
-    fuzzy: S.fuzzy,
+function closeRound() {
+  if (state.phase !== 'question') return;
+  clearTimeout(state.timer);
+  const r = currentRound();
+  if (r) r.closed = true;
+  state.phase = 'results';
+  scheduleBroadcast();
+}
+
+function resetGame() {
+  clearTimeout(state.timer);
+  rounds.length = 0;
+  state.questions.forEach((q) => { q.played = false; });
+  state.phase = 'lobby';
+  state.endsAt = 0;
+}
+
+// ---------------------------------------------------------------------------
+// בניית המצב ששולחים ללקוחות
+// ---------------------------------------------------------------------------
+function isOnline(nameKey) {
+  for (const c of clients) if (!c.host && c.nameKey === nameKey) return true;
+  return false;
+}
+
+function buildShared() {
+  const cur = currentRound();
+  const totals = new Map();
+  for (const k of state.players.keys()) totals.set(k, 0);
+  let curRes = null;
+  for (const r of rounds) {
+    if (!r.closed) continue;
+    const res = computeRound(r);
+    if (r === cur) curRes = res;
+    res.pointsBy.forEach((pts, pk) => totals.set(pk, (totals.get(pk) || 0) + pts));
+  }
+  const showRound = state.phase === 'results' && curRes;
+  const rows = [...state.players.entries()].map(([pkey, p]) => ({
+    pkey,
+    name: p.name,
+    total: totals.get(pkey) || 0,
+    delta: showRound ? curRes.pointsBy.get(pkey) || 0 : 0,
+  }));
+  rows.sort((a, b) => b.total - a.total || a.name.localeCompare(b.name, 'he'));
+  let rank = 0;
+  rows.forEach((r, i) => { if (i === 0 || r.total !== rows[i - 1].total) rank = i + 1; r.rank = rank; });
+
+  const nameOf = (k) => (state.players.has(k) ? state.players.get(k).name : '');
+  const groups = showRound ? curRes.groups : [];
+  const noAnswer = showRound ? rows.filter((r) => !curRes.pointsBy.has(r.pkey)).map((r) => r.name) : [];
+
+  const pub = {
+    serverNow: Date.now(),
+    phase: state.phase,
+    answerSeconds: ANSWER_SECONDS,
+    maxPlayers: MAX_PLAYERS,
+    round: cur ? { n: rounds.length, total: state.questions.length, text: cur.text } : null,
+    endsAt: state.phase === 'question' ? state.endsAt : 0,
+    players: [...state.players.entries()].map(([k, p]) => ({
+      name: p.name,
+      online: isOnline(k),
+      answered: cur ? cur.answers.has(k) && !!strictKey(cur.answers.get(k)) : false,
+    })),
+    leaderboard: rows.map((r) => ({ rank: r.rank, name: r.name, total: r.total, delta: r.delta })),
+    noAnswer,
   };
+  return { pub, rows, groups, curRes, cur, nameOf };
 }
-function resultsView() {
-  const groups = groupAnswers(S.qi);
-  const names = id => (S.players[id] || {}).name || '?';
-  return groups.map(g => ({ label: g.label, variants: g.variants, count: g.count, points: g.points, who: g.pids.map(names) }));
-}
-function playerView(id) {
-  const v = baseView();
-  v.joined = !!S.players[id];
-  v.name = (S.players[id] || {}).name;
-  v.myAnswer = (S.answers[S.qi] || {})[id] || null;
-  if (S.phase === 'results') { v.results = resultsView(); v.myPoints = pointsFor(S.qi)[id] || 0; }
-  if (S.phase === 'results' || S.phase === 'final') {
-    const lb = leaderboard(); v.leaderboard = lb.map(x => ({ name: x.name, score: x.score, me: x.id === id }));
+
+function personalize(sh, c) {
+  const out = Object.assign({}, sh.pub);
+  if (c.host) {
+    out.host = true;
+    out.groups = sh.groups.map((g) => ({
+      id: g.id, display: g.display, count: g.count, points: g.points,
+      players: g.pkeys.map(sh.nameOf), variants: g.variants,
+    }));
+    out.questions = state.questions.map((q) => ({ id: q.id, text: q.text, played: q.played }));
+    out.questionsTouched = state.questionsTouched;
+    out.unplayed = state.questions.filter((q) => !q.played).length;
+    out.smart = sh.cur && (state.phase === 'question' || state.phase === 'results') ? sh.cur.smart : state.settings.smartMerge;
+    out.me = null;
+    return out;
   }
-  return v;
-}
-function hostView() {
-  const v = baseView();
-  v.questions = S.questions;
-  v.players = leaderboard().map(x => ({ name: x.name, score: x.score }));
-  v.closed = S.closed;
-  const ans = S.answers[S.qi] || {};
-  v.answeredNames = Object.keys(ans).map(id => (S.players[id] || {}).name);
-  v.waitingNames = Object.keys(S.players).filter(id => !(id in ans)).map(id => S.players[id].name);
-  if (S.phase === 'results') v.results = resultsView();
-  if (S.phase === 'results' || S.phase === 'final') v.leaderboard = leaderboard().map(x => ({ name: x.name, score: x.score }));
-  return v;
+  out.groups = sh.groups.map((g) => ({
+    id: g.id, display: g.display, count: g.count, points: g.points,
+    players: g.pkeys.map(sh.nameOf), mine: g.pkeys.includes(c.nameKey),
+  }));
+  const p = state.players.get(c.nameKey);
+  if (!p) { out.me = null; return out; }
+  const row = sh.rows.find((r) => r.pkey === c.nameKey);
+  const cur = sh.cur;
+  out.me = {
+    name: p.name,
+    answered: !!(cur && cur.answers.has(c.nameKey)),
+    myAnswer: (cur && cur.answers.get(c.nameKey)) || '',
+    total: row ? row.total : 0,
+    rank: row ? row.rank : 0,
+    points: state.phase === 'results' && sh.curRes ? sh.curRes.pointsBy.get(c.nameKey) || 0 : 0,
+  };
+  return out;
 }
 
-// ---------- SSE ----------
-const clients = new Set();
-function pushAll() {
-  for (const c of clients) {
-    try { c.res.write('data: ' + JSON.stringify(c.host ? hostView() : playerView(c.id)) + '\n\n'); } catch (e) { clients.delete(c); }
-  }
+function writeClient(c, obj) {
+  try { c.res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch (e) { clients.delete(c); }
 }
-setInterval(() => { for (const c of clients) try { c.res.write(': ping\n\n'); } catch (e) { clients.delete(c); } }, 15000).unref();
-
-// ---------- HTTP ----------
-function body(req) {
-  return new Promise(r => { let d = ''; req.on('data', c => { d += c; if (d.length > 1e5) req.destroy(); }); req.on('end', () => { try { r(JSON.parse(d || '{}')); } catch (e) { r({}); } }); });
+function broadcastNow() {
+  if (!clients.size) return;
+  const sh = buildShared();
+  for (const c of [...clients]) writeClient(c, personalize(sh, c));
 }
-function json(res, o, code = 200) { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(o)); }
+let bTimer = null;
+function scheduleBroadcast() {
+  if (bTimer) return;
+  bTimer = setTimeout(() => { bTimer = null; broadcastNow(); }, 40);
+}
+setInterval(() => {
+  for (const c of [...clients]) { try { c.res.write(': ping\n\n'); } catch (e) { clients.delete(c); } }
+}, 20000);
 
-function hostAction(b) {
-  switch (b.action) {
-    case 'addQuestions': {
-      const lines = String(b.text || '').split('\n').map(s => s.trim()).filter(Boolean);
-      S.questions.push(...lines); break;
+// ---------------------------------------------------------------------------
+// פעולות מנחה
+// ---------------------------------------------------------------------------
+function cleanLine(s, max) {
+  return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function hostAction(action, body) {
+  const cur = currentRound();
+  switch (action) {
+    case 'verify':
+      return { ok: true };
+    case 'start':
+      if (state.phase !== 'lobby') return { error: 'המשחק כבר התחיל' };
+      return startNext();
+    case 'close':
+      if (state.phase !== 'question') return { error: 'אין שאלה פתוחה כרגע' };
+      closeRound();
+      return { ok: true };
+    case 'next':
+      if (state.phase !== 'results') return { error: 'אפשר להמשיך רק אחרי שהשאלה נסגרה' };
+      if (state.questions.some((q) => !q.played)) return startNext();
+      state.phase = 'final';
+      return { ok: true };
+    case 'finish':
+      if (state.phase !== 'results') return { error: 'אפשר לסיים רק מתוך מסך התוצאות' };
+      state.phase = 'final';
+      return { ok: true };
+    case 'reset':
+      resetGame();
+      return { ok: true };
+    case 'smart': {
+      const v = !!body.value;
+      state.settings.smartMerge = v;
+      if (cur && (state.phase === 'question' || state.phase === 'results')) cur.smart = v;
+      return { ok: true };
     }
-    case 'delQuestion': if (S.phase === 'lobby') S.questions.splice(b.i, 1); break;
-    case 'start': { // פותח שאלה (הבאה או לפי אינדקס)
-      const i = Number.isInteger(b.i) ? b.i : S.qi + 1;
-      if (i >= 0 && i < S.questions.length) { S.qi = i; S.phase = 'question'; S.answers[i] = {}; S.closed = S.closed.filter(x => x !== i); S.manual[i] = []; }
-      break;
+    case 'merge': {
+      const sks = (Array.isArray(body.sks) ? body.sks : []).filter((s) => typeof s === 'string');
+      if (!cur || state.phase !== 'results') return { error: 'אפשר למזג רק במסך התוצאות' };
+      if (sks.length < 2) return { error: 'צריך לסמן לפחות שתי תשובות' };
+      for (let i = 1; i < sks.length; i++) cur.manual.push([sks[0], sks[i]]);
+      return { ok: true };
     }
-    case 'close': if (S.phase === 'question') { S.phase = 'results'; if (!S.closed.includes(S.qi)) S.closed.push(S.qi); } break;
-    case 'final': S.phase = 'final'; break;
-    case 'merge': if (S.phase === 'results') (S.manual[S.qi] = S.manual[S.qi] || []).push([b.a, b.b]); break;
-    case 'resetMerges': S.manual[S.qi] = []; break;
-    case 'fuzzy': S.fuzzy = !!b.on; break;
-    case 'kick': for (const id in S.players) if (S.players[id].name === b.name) { delete S.players[id]; } break;
-    case 'reset': S.phase = 'lobby'; S.qi = -1; S.answers = {}; S.closed = []; S.manual = {}; break;
-    case 'resetAll': S.phase = 'lobby'; S.qi = -1; S.answers = {}; S.closed = []; S.manual = {}; S.players = {}; S.questions = []; break;
+    case 'split': {
+      const sks = (Array.isArray(body.sks) ? body.sks : []).filter((s) => typeof s === 'string');
+      if (!cur || state.phase !== 'results') return { error: 'אפשר לפצל רק במסך התוצאות' };
+      const set = new Set(sks);
+      cur.manual = cur.manual.filter((p) => !set.has(p[0]) && !set.has(p[1]));
+      sks.forEach((s) => { if (!cur.splits.includes(s)) cur.splits.push(s); });
+      return { ok: true };
+    }
+    case 'unmerge-all':
+      if (!cur || state.phase !== 'results') return { error: 'אפשר לבטל מיזוגים רק במסך התוצאות' };
+      cur.manual = [];
+      cur.splits = [];
+      return { ok: true };
+    case 'q-add': {
+      const lines = (Array.isArray(body.lines) ? body.lines : []).map((l) => cleanLine(l, 120)).filter(Boolean);
+      if (!lines.length) return { error: 'לא נכתבה שאלה' };
+      if (state.questions.length + lines.length > 60) return { error: 'יותר מדי שאלות' };
+      lines.forEach((t) => state.questions.push({ id: state.nextQid++, text: t, played: false }));
+      state.questionsTouched = true;
+      return { ok: true };
+    }
+    case 'q-edit': {
+      const q = state.questions.find((x) => x.id === body.id);
+      const t = cleanLine(body.text, 120);
+      if (!q || !t) return { error: 'לא ניתן לערוך' };
+      q.text = t;
+      state.questionsTouched = true;
+      return { ok: true };
+    }
+    case 'q-delete': {
+      const i = state.questions.findIndex((x) => x.id === body.id);
+      if (i < 0) return { error: 'השאלה לא נמצאה' };
+      state.questions.splice(i, 1);
+      state.questionsTouched = true;
+      return { ok: true };
+    }
+    case 'q-move': {
+      const i = state.questions.findIndex((x) => x.id === body.id);
+      const j = i + (body.dir < 0 ? -1 : 1);
+      if (i < 0 || j < 0 || j >= state.questions.length) return { ok: true };
+      const tmp = state.questions[i]; state.questions[i] = state.questions[j]; state.questions[j] = tmp;
+      state.questionsTouched = true;
+      return { ok: true };
+    }
+    case 'q-set': {
+      // שחזור גיבוי מהדפדפן של המנחה אחרי שהשרת התאפס
+      if (state.questionsTouched || state.phase !== 'lobby') return { ok: true };
+      const lines = (Array.isArray(body.list) ? body.list : []).map((l) => cleanLine(l, 120)).filter(Boolean).slice(0, 60);
+      if (!lines.length) return { ok: true };
+      state.questions = lines.map((t) => ({ id: state.nextQid++, text: t, played: false }));
+      state.questionsTouched = true;
+      return { ok: true };
+    }
+    case 'kick': {
+      const k = strictKey(body.name);
+      if (state.players.has(k)) state.players.delete(k);
+      return { ok: true };
+    }
+    default:
+      return { error: 'פעולה לא מוכרת' };
   }
 }
 
-const server = http.createServer(async (req, res) => {
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+function sendJson(res, code, obj) {
+  const s = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(s);
+}
+function readBody(req) {
+  return new Promise((resolve) => {
+    let data = '';
+    req.on('data', (ch) => { data += ch; if (data.length > 65536) { req.destroy(); resolve(null); } });
+    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { resolve(null); } });
+    req.on('error', () => resolve(null));
+  });
+}
+function codeOk(code) {
+  const a = Buffer.from(String(code || ''));
+  const b = Buffer.from(HOST_CODE);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
-  if (req.method === 'GET' && url.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(PLAYER_HTML); }
-  if (url.pathname === '/ping') { res.writeHead(200); return res.end('ok'); }
-  if (req.method === 'GET' && url.pathname === '/host') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(HOST_HTML); }
-  if (req.method === 'GET' && url.pathname === '/events') {
-    const host = url.searchParams.get('pin') === HOST_PIN;
-    const id = url.searchParams.get('id');
-    if (url.searchParams.get('role') === 'host' && !host) { res.writeHead(403); return res.end(); }
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-    const c = { res, host: url.searchParams.get('role') === 'host', id };
-    clients.add(c); req.on('close', () => clients.delete(c));
-    res.write('retry: 1500\n\ndata: ' + JSON.stringify(c.host ? hostView() : playerView(id)) + '\n\n');
+  const p = url.pathname.replace(/\/+$/, '') || '/';
+
+  if (req.method === 'GET' && (p === '/' || p === '/host')) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(HTML);
+  }
+  if (req.method === 'GET' && p === '/healthz') {
+    res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+    return res.end('ok');
+  }
+  if (req.method === 'GET' && p === '/favicon.ico') { res.writeHead(204); return res.end(); }
+
+  if (req.method === 'GET' && p === '/api/stream') {
+    const host = url.searchParams.get('host') === '1';
+    if (host && !codeOk(url.searchParams.get('code'))) return sendJson(res, 403, { error: 'קוד שגוי' });
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write('retry: 2000\n\n');
+    const c = { res, host, nameKey: host ? null : strictKey(url.searchParams.get('name') || '') };
+    clients.add(c);
+    writeClient(c, personalize(buildShared(), c));
+    scheduleBroadcast();
+    req.on('close', () => { clients.delete(c); scheduleBroadcast(); });
     return;
   }
-  if (req.method === 'POST' && url.pathname === '/api/join') {
-    const b = await body(req); const name = String(b.name || '').trim().slice(0, 30);
-    if (!name) return json(res, { error: 'name' }, 400);
-    let id = b.id && S.players[b.id] ? b.id : null;
-    if (!id) { // אותו שם = אותו שחקן (חזרה אחרי ניתוק)
-      id = Object.keys(S.players).find(k => S.players[k].name === name) || crypto.randomBytes(6).toString('hex');
+
+  if (req.method === 'POST' && p.startsWith('/api/')) {
+    const body = await readBody(req);
+    if (body === null) return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+
+    if (p === '/api/join') {
+      const name = cleanLine(body.name, MAX_NAME_LEN);
+      const key = strictKey(name);
+      if (!key) return sendJson(res, 200, { error: 'נא להקליד שם' });
+      if (state.players.has(key)) {
+        scheduleBroadcast();
+        return sendJson(res, 200, { ok: true, name: state.players.get(key).name });
+      }
+      if (state.players.size >= MAX_PLAYERS) return sendJson(res, 200, { error: 'המשחק מלא (עד ' + MAX_PLAYERS + ' משתתפים)' });
+      state.players.set(key, { name });
+      scheduleBroadcast();
+      return sendJson(res, 200, { ok: true, name });
     }
-    S.players[id] = { name }; pushAll(); return json(res, { id });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/answer') {
-    const b = await body(req);
-    if (S.phase !== 'question' || !S.players[b.id]) return json(res, { error: 'closed' }, 400);
-    const text = String(b.text || '').trim().slice(0, 80);
-    if (!text) return json(res, { error: 'empty' }, 400);
-    S.answers[S.qi][b.id] = text; pushAll(); return json(res, { ok: true });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/host') {
-    const b = await body(req);
-    if (b.pin !== HOST_PIN) return json(res, { error: 'pin' }, 403);
-    hostAction(b); pushAll(); return json(res, { ok: true });
-  }
-  res.writeHead(404); res.end('not found');
-});
 
-// ---------- דפים ----------
-const CSS = `*{box-sizing:border-box}body{margin:0;min-height:100vh;font-family:system-ui,Arial,sans-serif;color:#3b2a08;direction:rtl;text-align:center;background:radial-gradient(circle at 50% 0,#fff6d6,#f3dc9a 55%,#e6c46a)}
-.w{max-width:640px;margin:0 auto;padding:18px}h1{margin:.3em 0;color:#8a5a00;text-shadow:0 2px 0 #fff8}h2{color:#8a5a00;margin:.4em 0}
-.logo{font-size:3.4rem;font-weight:800;color:#b07a10;letter-spacing:1px;text-shadow:0 2px 0 #fff,0 0 18px #fff9}.logo small{display:block;font-size:1.1rem;color:#6b4a0a}
-input,button,textarea,select{font:inherit;font-size:1.2rem;border-radius:14px;border:2px solid #d9b24a;padding:14px;margin:6px 0;width:100%}
-input,textarea,select{background:#fffdf5;color:#2b1d03;text-align:right}button{background:linear-gradient(#f7d46a,#d9a62a);color:#3b2a08;font-weight:800;cursor:pointer;box-shadow:0 3px 0 #a9791a}
-button.s{background:#fff3c8;color:#6b4a0a;font-size:1rem;padding:8px;width:auto;display:inline-block;margin:2px;box-shadow:none}
-.card{background:#fffbea;border:2px solid #e6c46a;border-radius:16px;padding:12px;margin:10px 0;box-shadow:0 4px 14px #a9791a33}.q{font-size:1.8rem;font-weight:800;margin:20px 0}
-.row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid #ecd9a0;text-align:right}
-.big{font-size:2.6rem}.dim{color:#7d6428}.gold{color:#b07a10}.me{background:#ffe9a3;border-radius:8px}
-.balloons{font-size:2rem;letter-spacing:6px}`;
-const SSE_JS = `function connect(url,cb){const es=new EventSource(url);es.onmessage=e=>cb(JSON.parse(e.data));}
-function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
-function post(u,b){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json());}`;
+    if (p === '/api/answer') {
+      const key = strictKey(body.name);
+      const cur = currentRound();
+      if (!state.players.has(key)) return sendJson(res, 200, { error: 'לא מחוברים למשחק', rejoin: true });
+      if (state.phase !== 'question' || !cur || Date.now() > state.endsAt + GRACE_MS) {
+        return sendJson(res, 200, { error: 'הזמן נגמר, התשובה לא נקלטה', late: true });
+      }
+      const text = cleanLine(body.text, MAX_ANSWER_LEN);
+      if (!strictKey(text)) return sendJson(res, 200, { error: 'נא להקליד תשובה' });
+      cur.answers.set(key, text);
+      scheduleBroadcast();
+      return sendJson(res, 200, { ok: true });
+    }
 
-const PLAYER_HTML = `<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>הכי נדיר</title><style>${CSS}</style></head><body><div class="w" id="app"></div><script>${SSE_JS}
-let id=localStorage.getItem('pid')||'',name=localStorage.getItem('pname')||'',v=null,typed='';
-const app=document.getElementById('app');
-async function join(n){const r=await post('/api/join',{id,name:n});id=r.id;name=n;localStorage.setItem('pid',id);localStorage.setItem('pname',n);start();}
-function start(){connect('/events?role=player&id='+encodeURIComponent(id),d=>{v=d;draw();});}
-function lb(){return '<div class="card"><h2>טבלה</h2>'+v.leaderboard.map((p,i)=>'<div class="row'+(p.me?' me':'')+'"><span>'+(i+1)+'. '+esc(p.name)+'</span><b>'+p.score+'</b></div>').join('')+'</div>';}
-function draw(){
- if(!v.joined){ if(name){join(name);return;} 
-  if(!document.getElementById('nm')) app.innerHTML='<div class="balloons">🎈🎈🎈</div><div class="logo">הכי נדיר<small>50 לאמא 🎉</small></div><p>איך קוראים לך?</p><input id="nm" placeholder="השם שלך" maxlength="30"><button id="go">כניסה</button>';
-  document.getElementById('go').onclick=()=>{const n=document.getElementById('nm').value.trim();if(n)join(n);};return;}
- if(v.phase==='lobby'){app.innerHTML='<h1>היי '+esc(v.name)+'!</h1><p class="big">⏳</p><p>ממתינים שהמשחק יתחיל…</p><p class="dim">'+v.playerCount+' משתתפים</p>';return;}
- if(v.phase==='question'){
-  if(v.myAnswer){app.innerHTML='<h2>שאלה '+(v.qi+1)+'</h2><div class="q">'+esc(v.question)+'</div><div class="card"><p>התשובה שלך:</p><b class="big gold">'+esc(v.myAnswer)+'</b></div><p>✅ נקלטה. ממתינים לאחרים ('+v.answeredCount+'/'+v.playerCount+')</p><button class="s" id="chg">שינוי תשובה</button>';document.getElementById('chg').onclick=()=>{v.myAnswer=null;draw();};return;}
-  if(!document.getElementById('ans')||document.getElementById('ans').dataset.q!=v.qi){app.innerHTML='<h2>שאלה '+(v.qi+1)+'</h2><div class="q">'+esc(v.question)+'</div><input id="ans" data-q="'+v.qi+'" placeholder="התשובה שלך" maxlength="80" autocomplete="off"><button id="send">שליחה</button><p class="dim">ככל שהתשובה נדירה יותר, מקבלים יותר נקודות</p>';
-   const a=document.getElementById('ans');a.value=typed;a.oninput=()=>typed=a.value;
-   document.getElementById('send').onclick=async()=>{const t=a.value.trim();if(!t)return;const r=await post('/api/answer',{id,text:t});if(r.ok){typed='';}};}
-  return;}
- if(v.phase==='results'){typed='';
-  app.innerHTML='<h2>תוצאות שאלה '+(v.qi+1)+'</h2><div class="q">'+esc(v.question)+'</div><div class="card"><p>הניקוד שלך בשאלה:</p><b class="big gold">+'+v.myPoints+'</b></div>'+
-   '<div class="card">'+v.results.map(g=>'<div class="row"><span>'+esc(g.label)+' <span class="dim">('+g.count+')</span></span><b>+'+g.points+'</b></div>').join('')+'</div>'+lb();return;}
- if(v.phase==='final'){app.innerHTML='<h1>🏆 סיום 🏆</h1>'+lb();}
-}
-if(name&&id)start();else if(name)join(name);else{v={joined:false};draw();start();}
-</script></body></html>`;
-
-const HOST_HTML = `<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>הכי נדיר - מנחה</title><style>${CSS}.w{max-width:900px}</style></head><body><div class="w" id="app"></div><script>${SSE_JS}
-let pin=sessionStorage.getItem('pin')||prompt('קוד מנחה:')||'';sessionStorage.setItem('pin',pin);
-let v=null;const app=document.getElementById('app');
-const H=(action,x)=>post('/api/host',Object.assign({pin,action},x||{}));
-connect('/events?role=host&pin='+encodeURIComponent(pin),d=>{v=d;draw();});
-window.act=H;setInterval(()=>fetch('/ping'),240000);
-function lb(){return '<div class="card"><h2>טבלה</h2>'+v.leaderboard.map((p,i)=>'<div class="row"><span>'+(i+1)+'. '+esc(p.name)+'</span><b>'+p.score+'</b></div>').join('')+'</div>';}
-let keepText='';
-function draw(){
- const link=location.origin+'/';
- let h='<div class="logo">הכי נדיר<small>מסך מנחה</small></div><div class="card dim">שחקנים נכנסים לכתובת: <b class="gold" style="font-size:1.6rem">'+esc(link)+'</b><br>'+v.playerCount+' משתתפים: '+v.players.map(p=>esc(p.name)).join(', ')+'</div>';
- if(v.phase==='lobby'){
-  h+='<div class="card"><h2>שאלות ('+v.questions.length+')</h2>'+v.questions.map((q,i)=>'<div class="row"><span>'+(i+1)+'. '+esc(q)+'</span><button class="s" onclick="act(\\'delQuestion\\',{i:'+i+'})">מחיקה</button></div>').join('')+
-   '<textarea id="nq" rows="3" placeholder="שאלה חדשה (אפשר כמה, שורה לכל שאלה)">'+esc(keepText)+'</textarea><button onclick="addQ()">הוספת שאלות</button></div>';
-  if(v.questions.length) h+='<button onclick="act(\\'start\\')">▶ התחלת המשחק (שאלה 1)</button>';
- } else if(v.phase==='question'){
-  h+='<h2>שאלה '+(v.qi+1)+' מתוך '+v.total+'</h2><div class="q big">'+esc(v.question)+'</div><p class="big gold">'+v.answeredCount+' / '+v.playerCount+' ענו</p><p class="dim">עדיין לא ענו: '+v.waitingNames.map(esc).join(', ')+'</p><button onclick="act(\\'close\\')">⏹ סגירה והצגת תוצאות</button>';
- } else if(v.phase==='results'){
-  h+='<h2>תוצאות שאלה '+(v.qi+1)+': '+esc(v.question)+'</h2><div class="card">'+v.results.map((g,gi)=>'<div class="row"><span><b>'+esc(g.label)+'</b> ('+g.count+') +'+g.points+' נק\\'<br><span class="dim">'+g.who.map(esc).join(', ')+(g.variants.length>1?' | נכתב: '+g.variants.map(esc).join(' / '):'')+'</span></span><select onchange="mergeG('+gi+',this.value)"><option value="">מיזוג עם…</option>'+v.results.map((o,oi)=>oi===gi?'':'<option value="'+oi+'">'+esc(o.label)+'</option>').join('')+'</select></div>').join('')+'</div>'+
-   '<button class="s" onclick="act(\\'resetMerges\\')">ביטול מיזוגים ידניים</button> <button class="s" onclick="act(\\'fuzzy\\',{on:'+(!v.fuzzy)+'})">מיזוג חכם: '+(v.fuzzy?'פועל':'כבוי')+' (לחץ להחלפה)</button>'+lb()+
-   (v.qi+1<v.total?'<button onclick="act(\\'start\\')">▶ שאלה הבאה</button>':'')+'<button onclick="act(\\'final\\')">🏆 סיום והכרזת מנצח</button>';
- } else {h+='<h1 class="big">🏆 הטבלה הסופית 🏆</h1>'+lb()+'<button class="s" onclick="if(confirm(\\'לאפס את המשחק?\\'))act(\\'reset\\')">איפוס משחק (שומר שחקנים ושאלות)</button>';}
- const ta=document.getElementById('nq');if(ta)keepText=ta.value;
- if(ta&&document.activeElement===ta)return;
- app.innerHTML=h;
-}
-function addQ(){const t=document.getElementById('nq').value;keepText='';H('addQuestions',{text:t});}
-function mergeG(gi,oi){if(oi==='')return;H('merge',{a:v.results[gi].variants[0],b:v.results[+oi].variants[0]});}
-</script></body></html>`;
-
-if (require.main === module) {
-  server.listen(PORT, () => console.log('המשחק רץ. שחקנים: http://localhost:' + PORT + '/   מנחה: http://localhost:' + PORT + '/host   קוד מנחה: ' + HOST_PIN));
-}
-module.exports = { normKey, S, groupAnswers };
+    if (p.startsWith('/api/host/')) {
+      if (!codeOk(req.headers[
